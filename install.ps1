@@ -14,6 +14,7 @@
 
 .PARAMETER InstallDir
   Install directory. Defaults to %LOCALAPPDATA%\Programs\codelantern (no elevation).
+  The directory is added to the current user's PATH (never the machine PATH).
 
 .EXAMPLE
   .\install.ps1
@@ -58,7 +59,68 @@ function Test-Checksum {
   return ($actual -ieq $expected)
 }
 
-# ── main ─────────────────────────────────────────────────────────────────────
+function Get-NormalizedPathEntry {
+  # Compare PATH entries the way Windows resolves them: variables expanded,
+  # case-insensitive, trailing '\' ignored.
+  param([string]$Entry)
+  [Environment]::ExpandEnvironmentVariables($Entry.Trim()).TrimEnd('\')
+}
+
+function Test-PathListContains {
+  param([string]$PathList, [string]$Dir)
+  $target = Get-NormalizedPathEntry $Dir
+  foreach ($entry in ($PathList -split ';')) {
+    if ($entry.Trim() -and ((Get-NormalizedPathEntry $entry) -ieq $target)) { return $true }
+  }
+  return $false
+}
+
+function Send-EnvironmentChange {
+  # Tell running apps (Explorer in particular) that the environment changed, so
+  # terminals opened from now on see the new PATH. Best-effort: the registry
+  # change has already been made, so a failure here is not fatal.
+  try {
+    if (-not ('CodeLantern.NativeMethods' -as [type])) {
+      Add-Type -Namespace CodeLantern -Name NativeMethods -MemberDefinition @'
+[DllImport("user32.dll", SetLastError = true, CharSet = CharSet.Auto)]
+public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint Msg, UIntPtr wParam, string lParam, uint fuFlags, uint uTimeout, out UIntPtr lpdwResult);
+'@
+    }
+    $result = [UIntPtr]::Zero
+    # HWND_BROADCAST = 0xffff, WM_SETTINGCHANGE = 0x1a, SMTO_ABORTIFHUNG = 0x2
+    [void][CodeLantern.NativeMethods]::SendMessageTimeout([IntPtr]0xffff, 0x1a, [UIntPtr]::Zero, 'Environment', 2, 5000, [ref]$result)
+  } catch {
+    Write-Verbose "install.ps1: could not broadcast the environment change: $($_.Exception.Message)"
+  }
+}
+
+function Add-UserPathEntry {
+  # Append $Dir to the current user's PATH (HKCU\<SubKey>\Path). Returns
+  # 'added' or 'present'; throws if the PATH can't be updated.
+  #
+  # Reads and writes the raw registry value rather than using
+  # [Environment]::Get/SetEnvironmentVariable(..., 'User'): that API expands
+  # entries like %USERPROFILE%\bin and would write them back expanded.
+  param([string]$Dir, [string]$SubKey = 'Environment')
+  $key = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey($SubKey)
+  if (-not $key) { throw "could not open HKCU\$SubKey" }
+  try {
+    $raw = [string]$key.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+    if (Test-PathListContains -PathList $raw -Dir $Dir) { return 'present' }
+
+    # Keep the existing value's type (REG_EXPAND_SZ for most users) so entries
+    # that use variables keep working; a brand-new value is REG_EXPAND_SZ.
+    $kind = if ($key.GetValueNames() -contains 'Path') { $key.GetValueKind('Path') } else { [Microsoft.Win32.RegistryValueKind]::ExpandString }
+    $new = if (-not $raw) { $Dir } elseif ($raw.EndsWith(';')) { "$raw$Dir" } else { "$raw;$Dir" }
+    $key.SetValue('Path', $new, $kind)
+  } finally {
+    $key.Dispose()
+  }
+  Send-EnvironmentChange
+  return 'added'
+}
+
+# -- main -----------------------------------------------------------------------
 $arch = Get-TargetArch
 $base = if ($Version) {
   "https://github.com/$Repo/releases/download/$Version"
@@ -84,7 +146,7 @@ try {
   Get-Asset -Uri "$base/$name" -OutFile $archive
 
   if (-not (Test-Checksum -Archive $archive -ChecksumsFile $checksums)) {
-    throw "install.ps1: checksum verification failed for $name — aborting, nothing installed."
+    throw "install.ps1: checksum verification failed for $name - aborting, nothing installed."
   }
 
   $extract = Join-Path $tmp 'extract'
@@ -97,15 +159,32 @@ try {
   if (-not $bin) { throw "install.ps1: codelantern.exe not found in $name." }
 
   New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
-  Copy-Item -Path $bin.FullName -Destination (Join-Path $InstallDir 'codelantern.exe') -Force
+  # PATH entries must be absolute, so resolve a relative -InstallDir.
+  $InstallDir = (Resolve-Path -LiteralPath $InstallDir).ProviderPath.TrimEnd('\')
+  $exe = Join-Path $InstallDir 'codelantern.exe'
+  Copy-Item -Path $bin.FullName -Destination $exe -Force
 
-  $onPath = ($env:PATH -split ';') -contains $InstallDir
-  if (-not $onPath) {
-    Write-Warning "install.ps1: $InstallDir is not on your PATH. Add it (PowerShell): `$env:PATH = `"$InstallDir;`$env:PATH`" — or add it permanently via System > Environment Variables."
+  Write-Host "install.ps1: installed codelantern.exe to $InstallDir"
+
+  try {
+    $result = Add-UserPathEntry -Dir $InstallDir
+    if ($result -eq 'added') {
+      Write-Host "install.ps1: added $InstallDir to your user PATH. Restart any terminals that were already open to pick it up."
+    } else {
+      Write-Host "install.ps1: $InstallDir is already on your user PATH."
+    }
+    # Make it usable in this session too.
+    if (-not (Test-PathListContains -PathList $env:PATH -Dir $InstallDir)) {
+      $env:PATH = if ($env:PATH) { "$($env:PATH.TrimEnd(';'));$InstallDir" } else { $InstallDir }
+    }
+  } catch {
+    Write-Warning ("install.ps1: could not add $InstallDir to your user PATH ($($_.Exception.Message)).`n" +
+      "  To add it permanently: open Start, search for 'Edit environment variables for your account',`n" +
+      "  select 'Path' under 'User variables', click Edit > New, enter $InstallDir, click OK,`n" +
+      "  then open a new terminal.")
   }
 
-  Write-Host "install.ps1: installed to $InstallDir\codelantern.exe"
-  & (Join-Path $InstallDir 'codelantern.exe') --version
+  & $exe --version
 }
 finally {
   Remove-Item -Path $tmp -Recurse -Force -ErrorAction SilentlyContinue
